@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 from validate import (  # noqa: E402
     Validator,
     _count_needs_review,
+    _entry_point_warnings,
     _extract_dep_names,
     _find_non_numeric_leaves,
     _iter_io_slots,
@@ -55,7 +56,8 @@ def _minimal_section_b() -> dict:
         "status": "characterized",
         "language": {"name": "Python", "source": "README.md"},
         "environment_kind": {"value": "pip", "source": "README.md"},
-        "entry_points": [{"command": "python run.py", "purpose": "Run", "source": "README.md"}],
+        "entry_points": [{"command": "python run.py", "purpose": "Run", "source": "run.py",
+                          "confidence": "high"}],
     }
 
 
@@ -340,6 +342,28 @@ class TestSemanticEntryPoints:
         result = v._check_semantic(None, execution, None)
         assert result["execution_command_verified"] is False
 
+    def test_tool_applied_to_model_file_resolves_the_file(self, tmp_path):
+        # "xppaut -silent model.ode": the program is not a repo file; the
+        # runnable file is the later non-flag token.
+        (tmp_path / "model.ode").write_text("# xpp export")
+        execution = {
+            **_minimal_section_b(),
+            "entry_points": [{"command": "xppaut -silent model.ode", "purpose": "Run"}],
+        }
+        result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
+        assert result["execution_command_verified"] is True
+        assert result["execution_command_path"] == "model.ode"
+
+    def test_missing_script_does_not_fall_back_to_later_tokens(self, tmp_path):
+        # A missing script must still fail even if a later argument exists.
+        (tmp_path / "data.csv").write_text("x")
+        execution = {
+            **_minimal_section_b(),
+            "entry_points": [{"command": "python missing.py data.csv", "purpose": "Run"}],
+        }
+        result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
+        assert result["execution_command_verified"] is False
+
     def test_no_entry_points_is_not_a_failure(self, tmp_path):
         execution = {**_minimal_section_b(), "entry_points": []}
         v = Validator(input_path=tmp_path)
@@ -456,3 +480,54 @@ class TestFindNonNumericLeaves:
         # same value must not be treated inconsistently by the two layers.
         annotation = {"execution": {"compute": {"cpu_cores": {"value": "4.0"}}}}
         assert _find_non_numeric_leaves(annotation) == []
+
+
+# ---------------------------------------------------------------------------
+# Entry points a machine cannot run unattended — warning-only CLI field
+# ---------------------------------------------------------------------------
+
+
+def _eps(*commands: str) -> dict:
+    """execution dict whose entry_points carry the given commands, in order."""
+    return {"entry_points": [{"command": c, "purpose": "Run"} for c in commands]}
+
+
+class TestEntryPointWarnings:
+    def test_khajanchi_before_is_flagged(self):
+        # The annotation envbuild escalated on (run explore-sbml-1): COPASI GUI
+        # first, XPP without -silent, MATLAB without -batch.
+        found = _entry_point_warnings(_eps(
+            "COPASI khajanchi2017.cps",
+            "xppaut khajanchi2017.ode",
+            "matlab khajanchi2017-matlab.m",
+        ))
+        assert [w["index"] for w in found] == [0, 1, 2]
+        assert "GUI binary" in found[0]["reason"]
+        assert "-silent" in found[1]["reason"]
+        assert "-batch" in found[2]["reason"]
+
+    def test_khajanchi_after_is_clean(self):
+        # Revised order from references/sbml-model-reference.md.
+        assert _entry_point_warnings(_eps(
+            "xppaut -silent khajanchi2017.ode",
+            "octave-cli khajanchi2017-octave.m",
+            "CopasiSE khajanchi2017.cps",
+            "matlab -batch \"run('khajanchi2017-matlab.m')\"",
+        )) == []
+
+    def test_proprietary_first_is_flagged(self):
+        found = _entry_point_warnings(_eps(
+            "matlab -batch \"run('m-matlab.m')\"",
+            "octave --no-gui m-octave.m",
+        ))
+        assert len(found) == 1 and found[0]["index"] == 0
+        assert "proprietary" in found[0]["reason"]
+
+    def test_matlab_only_is_not_an_order_problem(self):
+        # Nothing open to move ahead of it (Malinzi-style single-tool entry).
+        assert _entry_point_warnings(_eps("matlab -batch \"run('m.m')\"")) == []
+
+    def test_python_and_missing_entry_points_report_nothing(self):
+        assert _entry_point_warnings(_eps("python run.py <config>")) == []
+        assert _entry_point_warnings({}) == []
+        assert _entry_point_warnings(None) == []

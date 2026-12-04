@@ -27,6 +27,10 @@ CLI exit code rules (structural check only):
     1 — any REQUIRED field missing or empty (details in stdout JSON)
     2 — usage error (bad args, missing file, or unparseable YAML)
 
+CLI warning-only fields (present only when non-empty; do not change exit code):
+    - range_like_numeric_fields — range/prose in a numeric leaf field
+    - entry_point_warnings — GUI binary, missing batch flag, proprietary tool first
+
 Warnings produced by Validator.validate() (do not change exit code):
     - needs_review count > 5
     - ontology coverage < 40% of eligible fields
@@ -159,6 +163,53 @@ def _find_non_numeric_leaves(annotation: dict[str, Any]) -> list[dict[str, Any]]
         except (TypeError, ValueError):
             flagged.append({"field_path": path, "value": val})
     return flagged
+
+
+# Programs a machine cannot run unattended as written. Kept in sync with the
+# batch-flag rule in references/schema.md (entry_points.command) and the runner
+# table in references/sbml-model-reference.md. Keys are lowercase program names.
+_GUI_BINARIES = {"copasi", "copasiui"}  # COPASI GUI; the CLI engine is CopasiSE
+_BATCH_FLAGS: dict[str, set[str]] = {
+    "xppaut": {"-silent"},
+    "octave": {"--no-gui", "--no-window-system", "-W"},  # octave-cli needs none
+    "matlab": {"-batch"},
+}
+_PROPRIETARY = {"matlab"}
+
+
+def _entry_point_warnings(execution: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return {index, command, reason} for entry points that cannot run unattended.
+
+    Catches the failure modes envbuild hit on BioModels entries: a GUI binary,
+    a missing batch-mode flag, or a proprietary tool listed first while an open
+    alternative exists later (consumers start from entry_points[0]).
+    Warning-only: does not affect the CLI's exit code.
+    """
+    eps = (execution or {}).get("entry_points")
+    if not isinstance(eps, list):
+        return []
+    found: list[dict[str, Any]] = []
+    progs: list[str] = []
+    for i, ep in enumerate(eps):
+        cmd = str(ep.get("command") or "") if isinstance(ep, dict) else ""
+        tokens = cmd.split()
+        # Program name without any directory prefix ("/usr/bin/xppaut" -> "xppaut").
+        prog = os.path.basename(tokens[0]).lower() if tokens else ""
+        progs.append(prog)
+        if prog in _GUI_BINARIES:
+            found.append({"index": i, "command": cmd,
+                          "reason": "GUI binary; use the command-line engine (CopasiSE)"})
+        elif prog in _BATCH_FLAGS and not _BATCH_FLAGS[prog] & set(tokens[1:]):
+            flags = " or ".join(sorted(_BATCH_FLAGS[prog]))
+            found.append({"index": i, "command": cmd,
+                          "reason": f"needs a batch-mode flag ({flags}) to run unattended"})
+    # Order: a proprietary tool first while a later entry uses something else.
+    if progs and progs[0] in _PROPRIETARY and any(
+        p and p not in _PROPRIETARY | _GUI_BINARIES for p in progs[1:]
+    ):
+        found.append({"index": 0, "command": str(eps[0].get("command")),
+                      "reason": "proprietary tool listed first; move open-source entries before it"})
+    return found
 
 
 class Validator:
@@ -469,11 +520,20 @@ class Validator:
             cmd = cmd.replace(".", "/") + ".py"
 
         # Strip any remaining arguments
-        path_part = cmd.split()[0] if cmd else cmd
+        tokens = cmd.split()
+        path_part = tokens[0] if tokens else cmd
+        if (self._input_path / path_part).exists():
+            return True, path_part
 
-        abs_path = self._input_path / path_part
-        exists = abs_path.exists()
-        return exists, path_part
+        # A bare program name (no "." or "/", e.g. "xppaut -silent model.ode") is a
+        # tool applied to a file: the runnable file is the first later non-flag
+        # token that exists. ponytail: whitespace split; quoted paths with spaces
+        # are not resolved.
+        if "." not in path_part and "/" not in path_part:
+            for tok in tokens[1:]:
+                if not tok.startswith("-") and (self._input_path / tok).exists():
+                    return True, tok
+        return False, path_part
 
     def _load_declared_deps(self) -> set[str]:
         """Return lowercase dep names found in setup.py / pyproject.toml."""
@@ -815,6 +875,12 @@ if __name__ == "__main__":
     non_numeric = _find_non_numeric_leaves(annotation)
     if non_numeric:
         result["range_like_numeric_fields"] = non_numeric
+
+    # Warning-only: entry points a machine cannot run unattended as written
+    # (GUI binary, missing batch flag, proprietary tool first). See SKILL.md Pass 2.
+    ep_warnings = _entry_point_warnings(annotation.get("execution"))
+    if ep_warnings:
+        result["entry_point_warnings"] = ep_warnings
 
     print(json.dumps(result, indent=2))
     sys.exit(0 if result["status"] == "pass" else 1)
