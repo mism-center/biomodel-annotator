@@ -45,11 +45,13 @@ Treat the model as SBML if **either** holds:
 Rules:
 
 - **Exhaustive within the table.** Emit one entry per file that matches a tier 2–3 row. Files no row matches (BioPAX `.owl`, `.pdf`, `.png`, `.svg`, author source zips) are not entry points; mention author sources in `execution.notes`.
-- **Order = tier, then table row order.** This is fixed so two runs produce the same list. Tier 3 always comes after every tier 2 entry. The one exception is the unscheduled-COPASI case under tier 4 below.
+- **Order = tier, then table row order.** This is fixed so two runs produce the same list. Tier 3 always comes after every tier 2 entry. The one exception: a tier-4 entry, when emitted, goes **first**.
 - **Tier 1 is empty until a runner is approved.** Until a row exists, never emit a command for the `.sedml` file. Record it in `execution.notes` ("curated experiment is `<x>.sedml`; no approved SED-ML runner yet") and in `io.experiment_protocol` (below). envbuild validates candidates; when one passes, it is added here with status `approved`.
-- **Tier 4 only when nothing else would produce output.** That means either:
-  - tiers 1–3 produced nothing (typically a lone SBML file with no exports); or
-  - every tier 2–3 entry is `CopasiSE` on a `.cps` with no scheduled task, i.e. no `<Task ... scheduled="true">` in the file (grep it). Such a run exits without simulating. Keep the `CopasiSE` entry for completeness, put the tier-4 entry **first**, and give `CopasiSE` the purpose "no task is scheduled in this .cps; exits without simulating".
+- **Tier 4 only when no open entry would produce output.** Tier 3 does not count: it is proprietary and cannot run on the open platform. That means either:
+  - tiers 1–2 produced nothing (a lone SBML file, or exports that are all MATLAB); or
+  - every tier 2 entry is `CopasiSE` on a `.cps` with no scheduled task, i.e. no `<Task ... scheduled="true">` in the file (grep it). Such a run exits without simulating; give `CopasiSE` the purpose "no task is scheduled in this .cps; exits without simulating".
+
+  Keep every tier 2–3 entry for completeness, after the tier-4 entry.
 
   `<MODEL>` is `position: 1`, `data_type: "path"`, `default` = the master file. `<END_TIME>` is `position: 2`, `data_type: "float"`, `default` = the SED-ML `outputEndTime` or a horizon stated in `curation_notes.txt`; if neither exists, `default: null` and the description says "no simulation horizon in sources; caller must supply". Add `libroadrunner` to `dependencies.runtime`. `purpose` must say "candidate runner, not yet validated by envbuild".
 - **Never emit** `COPASI`/`CopasiUI` (GUI binaries), `sedml-run` or any other tool not in this table, or a descriptive placeholder such as "SBML-compatible simulator". If you believe a tool is missing from the table, say so in `execution.notes`. Do not emit it.

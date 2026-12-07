@@ -163,12 +163,12 @@ execution:
     parallelism: "single" | "multi-thread" | "multi-process" | "MPI" | "GPU" | "distributed"
     typical_runtime: { value, unit, source, confidence }  # unit e.g. "minutes", "hours". value is a single number ("30", not "~30 minutes" or "10-20") — put approximations/ranges in notes instead.
   model_files:                         # OPTIONAL. For model-file artifacts (SBML, CellML, NeuroML, COMBINE archives); null for code repos. Tells consumers which file IS the model and which are derived conversions. All paths repo-relative.
-    master: "model.xml"                # REQUIRED in block. the model file (COMBINE manifest master="true", else the lone model file)
-    format: "SBML Level 2 Version 4"   # REQUIRED in block. format + level/version of the master
-    simulation_experiment: "model.sedml"  # OPTIONAL. SED-ML (or equivalent) experiment file; null if none
-    derived_exports: ["model.ode"]     # OPTIONAL. conversions of the master that entry_points run; [] if none
-    reference_result: "curation_image.png"  # OPTIONAL. figure/data showing the expected result of a run; null if none
-    source: "manifest.xml"             # REQUIRED in block
+    master: "<model file>"             # REQUIRED in block. the model file (COMBINE manifest master="true", else the lone model file)
+    format: "<format name + version>"  # REQUIRED in block. format and version/level of the master, as the format names them
+    simulation_experiment: "<experiment file>"  # OPTIONAL. simulation-experiment file (e.g. SED-ML); null if none
+    derived_exports: ["<export file>"] # OPTIONAL. conversions of the master that entry_points run; [] if none
+    reference_result: "<figure or data file>"  # OPTIONAL. figure/data showing the expected result of a run; null if none
+    source: "<manifest or master file>"  # REQUIRED in block
     confidence: ...                    # REQUIRED in block
   entry_points:                        # REQUIRED (non-empty list). one entry per runnable module/command the user might invoke. ORDER IS MEANINGFUL: consumers start from entry_points[0] — put entries that run unattended on open-source software first, proprietary/GUI-only last.
     - command: "python run_model.py <config>"   # REQUIRED. BASE invocation ONLY — interpreter + script/module, plus <PLACEHOLDER> tokens for required positionals. Do NOT inline flags/options as free-text (no "[--foo]", no "--config config.yaml"); every flag/option/positional goes in `arguments` below. ONE EXCEPTION: a flag without which the program cannot run unattended (batch/headless mode, e.g. "xppaut -silent", "matlab -batch") stays in `command`. The program must be a real executable named by a source or a framework reference's runner table — never a descriptive placeholder or invented tool.

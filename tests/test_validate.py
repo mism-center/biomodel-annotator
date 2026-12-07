@@ -164,6 +164,29 @@ class TestSectionB:
         result = v._check_section_b(_make_annotation(execution=execution))
         assert "execution.language.name" in result["empty"]
 
+    def test_model_files_absent_or_null_passes(self, tmp_path):
+        # OPTIONAL block: code repos omit it or set it null.
+        execution = {**_minimal_section_b(), "model_files": None}
+        result = self._validator(tmp_path)._check_section_b(_make_annotation(execution=execution))
+        assert result["missing"] == [] and result["empty"] == []
+
+    def test_model_files_complete_passes(self, tmp_path):
+        execution = {**_minimal_section_b(), "model_files": {
+            "master": "m.xml", "format": "SBML Level 2 Version 4",
+            "simulation_experiment": "m.sedml", "derived_exports": ["m.ode"],
+            "reference_result": None, "source": "manifest.xml", "confidence": "high",
+        }}
+        result = self._validator(tmp_path)._check_section_b(_make_annotation(execution=execution))
+        assert result["missing"] == [] and result["empty"] == []
+
+    def test_model_files_missing_required_and_absolute_paths(self, tmp_path):
+        execution = {**_minimal_section_b(), "model_files": {
+            "master": "/abs/m.xml", "derived_exports": ["C:/x/m.ode"], "source": "manifest.xml",
+        }}
+        result = self._validator(tmp_path)._check_section_b(_make_annotation(execution=execution))
+        assert set(result["missing"]) == {"execution.model_files.format", "execution.model_files.confidence"}
+        assert set(result["empty"]) == {"execution.model_files.master", "execution.model_files.derived_exports"}
+
 
 # ---------------------------------------------------------------------------
 # _extract_dep_names
@@ -342,17 +365,31 @@ class TestSemanticEntryPoints:
         result = v._check_semantic(None, execution, None)
         assert result["execution_command_verified"] is False
 
-    def test_tool_applied_to_model_file_resolves_the_file(self, tmp_path):
-        # "xppaut -silent model.ode": the program is not a repo file; the
-        # runnable file is the later non-flag token.
+    def test_tool_applied_to_model_file_checks_source(self, tmp_path):
+        # "xppaut -silent model.ode": the program is not a repo file, so the
+        # entry's `source` (the file it runs) is what must exist.
         (tmp_path / "model.ode").write_text("# xpp export")
-        execution = {
-            **_minimal_section_b(),
-            "entry_points": [{"command": "xppaut -silent model.ode", "purpose": "Run"}],
-        }
+        ep = {"command": "xppaut -silent model.ode", "purpose": "Run", "source": "model.ode"}
+        execution = {**_minimal_section_b(), "entry_points": [ep]}
         result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
         assert result["execution_command_verified"] is True
         assert result["execution_command_path"] == "model.ode"
+
+    def test_tool_with_missing_source_fails(self, tmp_path):
+        # Another existing token must not rescue a missing source file.
+        (tmp_path / "other.ode").write_text("# xpp export")
+        ep = {"command": "xppaut -silent model.ode other.ode", "purpose": "Run", "source": "model.ode"}
+        execution = {**_minimal_section_b(), "entry_points": [ep]}
+        result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
+        assert result["execution_command_verified"] is False
+
+    def test_inline_python_checks_source(self, tmp_path):
+        # Tier-4 libroadrunner one-liner: no script file; source is the model.
+        (tmp_path / "m.xml").write_text("<sbml/>")
+        ep = {"command": 'python -c "import roadrunner" <MODEL>', "purpose": "Run", "source": "m.xml"}
+        execution = {**_minimal_section_b(), "entry_points": [ep]}
+        result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
+        assert result["execution_command_verified"] is True
 
     def test_missing_script_does_not_fall_back_to_later_tokens(self, tmp_path):
         # A missing script must still fail even if a later argument exists.
@@ -522,6 +559,14 @@ class TestEntryPointWarnings:
         ))
         assert len(found) == 1 and found[0]["index"] == 0
         assert "proprietary" in found[0]["reason"]
+
+    def test_matlab_model_with_python_plotting_is_not_flagged(self):
+        # A python helper is not an open way to run the model; moving it first
+        # would make envbuild treat the plotting script as the model.
+        assert _entry_point_warnings(_eps(
+            "matlab -batch \"run('model.m')\"",
+            "python plot_results.py",
+        )) == []
 
     def test_matlab_only_is_not_an_order_problem(self):
         # Nothing open to move ahead of it (Malinzi-style single-tool entry).
