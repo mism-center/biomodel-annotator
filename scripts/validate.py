@@ -23,8 +23,11 @@ Bundled skill script — run as the final validation gate in Assembly:
 Fallback if uv is unavailable: `python3 scripts/validate.py ...` with PyYAML present.)
 
 CLI exit code rules (structural check only):
-    0 — all REQUIRED Section A & B fields present and non-empty
-    1 — any REQUIRED field missing or empty (details in stdout JSON)
+    0 — all REQUIRED Section A & B fields present and non-empty, every ontology
+        term with an ontology_label or a mapping_confidence other than none has
+        an iri, and every proteins_genes entry has a complete identifier or
+        mapping_confidence: none
+    1 — any of the above violated (details in stdout JSON)
     2 — usage error (bad args, missing file, or unparseable YAML)
 
 Warnings produced by Validator.validate() (do not change exit code):
@@ -86,6 +89,12 @@ REQUIRED_SECTION_B: list[tuple[str, str]] = [
 # REQUIRED; arguments/default_output_location OPTIONAL). default_output_location, when present,
 # must be a repo-relative path.
 REQUIRED_ENTRY_POINT_KEYS: list[str] = ["command", "purpose", "source", "confidence"]
+
+# Allowed model.biology.proteins_genes[].identifier.scheme values, matched exactly.
+# Mirrors the Bioregistry prefixes listed in references/schema.md.
+PROTEIN_GENE_SCHEMES: frozenset[str] = frozenset({"uniprot", "ensembl", "ncbigene", "hgnc", "pr"})
+
+_PROTEINS_GENES_PATH = "model.biology.proteins_genes"
 
 # Fields eligible for ontology mapping in the full annotation
 _ONTOLOGY_ELIGIBLE_PATHS = [
@@ -254,8 +263,9 @@ class Validator:
         if annotation is not None:
             section_a = self._check_section_a(annotation)
             section_b = self._check_section_b(annotation)
-            missing = section_a["missing"] + section_b["missing"]
-            empty   = section_a["empty"]   + section_b["empty"]
+            terms = self._check_ontology_terms(annotation)
+            missing = section_a["missing"] + section_b["missing"] + terms["missing"]
+            empty   = section_a["empty"]   + section_b["empty"]   + terms["empty"]
         else:
             # Legacy path — POC-2 flat-dict callers only.
             log.warning(
@@ -378,6 +388,74 @@ class Validator:
                                 positions.append(pos)
                         if len(positions) != len(set(positions)):
                             empty.append(f"{base}.arguments (duplicate positions)")
+
+        return {"missing": missing, "empty": empty}
+
+    def _check_ontology_terms(self, annotation: dict[str, Any]) -> dict[str, Any]:
+        """
+        Flag ontology terms that claim a mapping without an IRI, and proteins_genes
+        entries with neither a complete identifier nor ``mapping_confidence: none``.
+
+        A term claims a mapping when it has an ``ontology_label`` or a
+        ``mapping_confidence`` other than ``none``. Covers model, execution and io.
+        """
+        missing: list[str] = []
+        empty: list[str] = []
+
+        def _walk(node: Any, path: str) -> None:
+            # proteins_genes entries carry `identifier`, not `iri`; checked below.
+            if path == _PROTEINS_GENES_PATH:
+                return
+            if isinstance(node, dict):
+                mc = node.get("mapping_confidence")
+                claims_mapping = not _is_blank(node.get("ontology_label")) or (
+                    not _is_blank(mc) and not _is_none_confidence(mc)
+                )
+                if claims_mapping:
+                    iri = node.get("iri")
+                    if iri is None:
+                        missing.append(f"{path}.iri")
+                    elif _is_blank(iri):
+                        empty.append(f"{path}.iri")
+                for key, val in node.items():
+                    _walk(val, f"{path}.{key}")
+            elif isinstance(node, list):
+                for i, item in enumerate(node):
+                    _walk(item, f"{path}[{i}]")
+
+        for section in ("model", "execution", "io"):
+            _walk(annotation.get(section), section)
+
+        model = annotation.get("model")
+        biology = model.get("biology") if isinstance(model, dict) else None
+        proteins = biology.get("proteins_genes") if isinstance(biology, dict) else None
+        if isinstance(proteins, list):
+            for i, entry in enumerate(proteins):
+                base = f"{_PROTEINS_GENES_PATH}[{i}]"
+                if not isinstance(entry, dict):
+                    empty.append(base)
+                    continue
+                if _is_none_confidence(entry.get("mapping_confidence")):
+                    continue
+                ident = entry.get("identifier")
+                if ident is None:
+                    missing.append(f"{base}.identifier")
+                    continue
+                if not isinstance(ident, dict):
+                    empty.append(f"{base}.identifier")
+                    continue
+                scheme = ident.get("scheme")
+                if not isinstance(scheme, str) or scheme not in PROTEIN_GENE_SCHEMES:
+                    empty.append(f"{base}.identifier.scheme")
+                accession = ident.get("value")
+                # A prefixed value ("uniprot:P01375") would become a double-prefixed CURIE
+                # downstream. A pr id must be a string: unquoted YAML loads 000000134 as 92.
+                if (
+                    _is_blank(accession)
+                    or ":" in str(accession)
+                    or (scheme == "pr" and not isinstance(accession, str))
+                ):
+                    empty.append(f"{base}.identifier.value")
 
         return {"missing": missing, "empty": empty}
 
@@ -730,6 +808,14 @@ def _count_needs_review(obj: Any) -> int:
     return 0
 
 
+def _is_blank(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and not val.strip())
+
+
+def _is_none_confidence(mc: Any) -> bool:
+    return isinstance(mc, str) and mc.strip().lower() == "none"
+
+
 def _str_val(val: Any) -> str:
     """Return val as a stripped string, or '' for None/needs_review."""
     if val is None:
@@ -760,7 +846,9 @@ if __name__ == "__main__":
             "execution.yaml (execution + io + provenance); the two are reconstructed\n"
             "into one annotation in memory and checked together.\n\n"
             "Exit codes:\n"
-            "  0  pass  — all REQUIRED Section A & B fields present and non-empty\n"
+            "  0  pass  — all REQUIRED Section A & B fields present and non-empty,\n"
+            "             every mapped ontology term has an iri, and every\n"
+            "             proteins_genes entry has an identifier or mapping_confidence: none\n"
             "  1  fail  — a REQUIRED field is missing or empty (details in stdout JSON)\n"
             "  2  usage — bad args, missing file, or unparseable YAML\n\n"
             "Example:\n"

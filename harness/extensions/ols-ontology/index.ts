@@ -92,7 +92,7 @@ export default function (pi: ExtensionAPI) {
 			"Lexical search for ontology classes in EBI OLS4. " +
 			"Use for every mappable term in Pass 4. " +
 			"Provide the term as query and the target ontology as ontologyId. " +
-			"ontologyId values: mamo, go, chebi, ncbitaxon, swo, uo, sbo, edam, sio, cl, uberon, kisao.",
+			"ontologyId values: mamo, go, chebi, ncbitaxon, swo, uo, sbo, edam, sio, cl, uberon, kisao, pr.",
 		promptSnippet:
 			"Use ols_ontology_searchClasses in place of ols-ontology:searchClasses during Pass 4 " +
 			"ontology mapping. Always set ontologyId from references/ontologies.md.",

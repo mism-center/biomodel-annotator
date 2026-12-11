@@ -152,8 +152,17 @@ Strategy per term:
 1. Pick the most likely ontology from `references/ontologies.md`.
 2. Call `ols-ontology:searchClasses` with `ontologyId` set to that ontology.
 3. If the top hit's label matches the term closely (case-insensitive, ignoring trailing punctuation), accept it. If not, and embedding fallback is available, fall back to `searchClassesWithEmbeddingModel` for a semantic search.
-4. If you still don't have a confident hit, leave the `iri` field null, set `mapping_confidence: none`, and **append an entry to `provenance.unmapped_fields`** with: the field path in the YAML, every query attempted (ontology, query string, strategy, hit count, reason for not accepting). Do not invent IRIs.
-5. For each accepted mapping, record `iri`, `label` (from OLS — the *canonical* label, not your input string), `ontology`, and `mapping_confidence` (`high` for exact label match, `medium` for close match requiring judgment, `low` for embedding-only).
+4. If you still don't have a confident hit, leave the `iri` and `ontology_label` fields null, set `mapping_confidence: none`, and **append an entry to `provenance.unmapped_fields`** with: the field path in the YAML, every query attempted (ontology, query string, strategy, hit count, reason for not accepting). Do not invent IRIs.
+5. For each accepted mapping, record `iri`, `ontology_label` (from OLS — the *canonical* label, not your input string), `ontology`, and `mapping_confidence` (`high` for exact label match, `medium` for close match requiring judgment, `low` for embedding-only). `iri` is REQUIRED whenever `mapping_confidence` is not `none`: the validation gate fails any term that has `mapping_confidence` `high`/`medium`/`low` or an `ontology_label` but no `iri`.
+
+**`biological_processes` holds GO biological-process terms only.** A GO hit in the molecular-function or cellular-component namespace is never placed there, whatever its label; check the namespace as `references/ontologies.md` describes. If no biological-process term fits, the entry is `mapping_confidence: none` with an `unmapped_fields` entry.
+
+**`proteins_genes` uses an accession, not an IRI.** Record `identifier: {scheme, value}` with `scheme` one of `uniprot` | `ensembl` | `ncbigene` | `hgnc` | `pr` and `value` the bare local id, with no prefix or colon (`P01375`, not `uniprot:P01375`). Look in this order:
+1. **The model's own files** (e.g. SBML/CellML annotation URIs). If a file states an accession for the entry, use it and stop.
+2. **OLS, only when no file states one.** Search the Protein Ontology (`ontologyId="pr"`) with steps 2–3 above (lexical, then embedding fallback). Accept only PR terms (IRI `http://purl.obolibrary.org/obo/PR_…`). When `biology.species` gives the protein's organism, prefer that organism's term over the generic one. Gene ids (HGNC, Ensembl, NCBI Gene) are not in OLS and come only from step 1.
+3. **Neither found:** `identifier: null`, `mapping_confidence: none`, and one `unmapped_fields` entry recording the `strategy: "source"` attempt and every PR query.
+
+A PR id, whether a file states it or OLS returns it, is recorded by its local id: a plain UniProt accession (`PR:P36941`) as `{scheme: uniprot, value: P36941}`; any other PR id, a generic term (`PR:000000134`) or an isoform (`PR:P28908-2`), as `scheme: pr` (`value: "000000134"`, `value: "P28908-2"`). Never supply an accession that no file states and OLS did not return. Query details are in `references/ontologies.md`; exact shape, examples and the `mapping_confidence` meanings (which differ for file-stated and OLS-derived accessions) are in `references/schema.md`.
 
 Don't try to map purely structural fields (version strings, file paths, license SPDX codes — SPDX is already a controlled vocabulary).
 
@@ -185,7 +194,7 @@ Once all four passes are done:
    (Important: Try `uv` first, if `uv` is unavailable, fall back to `python3 "$SKILL_DIR/scripts/validate.py" --package <model-repo-root>/metadata-package` with PyYAML installed.) It reconstructs the `model:` and `execution:` sections from the two files, checks them against the REQUIRED fields in `references/schema.md`, prints a JSON result to stdout, and sets its exit code:
 
    - **Exit 0 (`status: "pass"`):** overwrite `provenance.validation` **in `execution.yaml`** with `{method: "cli", status: "pass", flagged_fields: []}` — this must be a populated mapping, not an empty `{}`. Then proceed to step 6.
-   - **Exit 1 (`status: "fail"`):** this is an instruction to go back and fix, not a reason to stop. The `missing_required_fields` and `empty_required_fields` lists name every field needing attention by path (e.g. `"model.name"` → `metadata.yaml`, `"execution.entry_points"` → `execution.yaml`). For each path: go back to the pass that owns it (Pass 1 for `model.*`, Pass 2 for `execution.*`), re-read the source files, and fill or correct the field in the written file — do not fabricate a value to satisfy the check; if a source truly lacks it, that is a `confidence: none` / `not_determined` value, which still resolves the structural gate. Record every path you touched in `execution.yaml`'s `provenance.validation.flagged_fields`, then re-run the validator. Repeat this fix-and-re-run loop until it exits 0. Never present a `status: "fail"` annotation.
+   - **Exit 1 (`status: "fail"`):** this is an instruction to go back and fix, not a reason to stop. The `missing_required_fields` and `empty_required_fields` lists name every field needing attention by path (e.g. `"model.name"` → `metadata.yaml`, `"execution.entry_points"` → `execution.yaml`). For each path: go back to the pass that owns it (Pass 1 for `model.*`, Pass 2 for `execution.*`), re-read the source files, and fill or correct the field in the written file — do not fabricate a value to satisfy the check; if a source truly lacks it, that is a `confidence: none` / `not_determined` value, which still resolves the structural gate. A path naming an `iri` or `identifier` belongs to Pass 4: record the IRI of the OLS hit you accepted (`fetch` it if needed), or the accession a model file states or the accepted PR hit gives; if there is none, set `mapping_confidence: none` and `ontology_label: null` (or `identifier: null`) and add an `unmapped_fields` entry recording the queries you ran. Never invent an IRI or accession to pass the gate. Record every path you touched in `execution.yaml`'s `provenance.validation.flagged_fields`, then re-run the validator. Repeat this fix-and-re-run loop until it exits 0. Never present a `status: "fail"` annotation.
    - **Exit 2:** usage error (missing file or unparseable YAML) — fix the invocation or the YAML and re-run.
 
    This is the only structural gate and it is not optional. Running it is the definition of "done" — an annotation that has not exited 0 is not finished, regardless of how complete it looks.
@@ -223,7 +232,7 @@ For **individual optional fields**: if a key is present in the schema but you fo
 
 ### Don't fabricate identifiers
 
-If you can't find a DOI, ORCID, or ontology IRI, leave it null. Do not guess. The annotation is a substrate for human curation, not the final word.
+If you can't find a DOI, ORCID, ontology IRI, or protein/gene accession, leave it null. Do not guess. The annotation is a substrate for human curation, not the final word.
 
 ### Keep it terse
 
