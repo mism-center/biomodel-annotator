@@ -162,8 +162,16 @@ execution:
     gpu_required: { value, source, confidence }   # boolean
     parallelism: "single" | "multi-thread" | "multi-process" | "MPI" | "GPU" | "distributed"
     typical_runtime: { value, unit, source, confidence }  # unit e.g. "minutes", "hours". value is a single number ("30", not "~30 minutes" or "10-20") — put approximations/ranges in notes instead.
-  entry_points:                        # REQUIRED (non-empty list). one entry per runnable module/command the user might invoke
-    - command: "python run_model.py <config>"   # REQUIRED. BASE invocation ONLY — interpreter + script/module, plus <PLACEHOLDER> tokens for required positionals. Do NOT inline flags/options as free-text (no "[--foo]", no "--config config.yaml"); every flag/option/positional goes in `arguments` below.
+  model_files:                         # OPTIONAL. For model-file artifacts (SBML, CellML, NeuroML, COMBINE archives); null for code repos. Tells consumers which file IS the model and which are derived conversions. All paths repo-relative.
+    master: "<model file>"             # REQUIRED in block. the model file (COMBINE manifest master="true", else the lone model file)
+    format: "<format name + version>"  # REQUIRED in block. format and version/level of the master, as the format names them
+    simulation_experiment: "<experiment file>"  # OPTIONAL. simulation-experiment file (e.g. SED-ML); null if none
+    derived_exports: ["<export file>"] # OPTIONAL. conversions of the master that entry_points run; [] if none
+    reference_result: "<figure or data file>"  # OPTIONAL. figure/data showing the expected result of a run; null if none
+    source: "<manifest or master file>"  # REQUIRED in block
+    confidence: ...                    # REQUIRED in block
+  entry_points:                        # REQUIRED (non-empty list). one entry per runnable module/command the user might invoke. ORDER IS MEANINGFUL: consumers start from entry_points[0] — put entries that run unattended on open-source software first, proprietary/GUI-only last.
+    - command: "python run_model.py <config>"   # REQUIRED. BASE invocation ONLY — interpreter + script/module, plus <PLACEHOLDER> tokens for required positionals. Do NOT inline flags/options as free-text (no "[--foo]", no "--config config.yaml"); every flag/option/positional goes in `arguments` below. ONE EXCEPTION: a flag without which the program cannot run unattended (batch/headless mode, e.g. "xppaut -silent", "matlab -batch") stays in `command`. The program must be a real executable named by a source or a framework reference's runner table — never a descriptive placeholder or invented tool.
       purpose: "Run the main simulation"          # REQUIRED
       arguments:                       # REQUIRED whenever the entry parses args (argparse/click/sys.argv/documented console-script flags); [] otherwise. One item per flag/option/positional. Enumerate them — do NOT bake them into `command`.
         - name: "--duration"           # REQUIRED. canonical token: a flag EXACTLY as typed on the CLI ("--duration", "-n") or a bare positional name ("config"). NOT a doc label like "--duration / -d" or "-d, --duration".
@@ -175,7 +183,7 @@ execution:
           user_can_override: true      # OPTIONAL. may the caller change this at run time.
       default_output_location: "out/run_model/"  # OPTIONAL. repo-relative path this entry writes results to (dir or file). Must be relative to the repo root — never absolute. Omit/null if the entry writes nothing or the location can't be determined.
       source: "run_model.py"           # REQUIRED. the file that makes this runnable: the module path with the __main__ block, or the config declaring the script (pyproject.toml/setup.py). NOT a README line ref.
-      confidence: ...                  # REQUIRED. high = declared script or verified __main__/runnable file; inferred = command reconstructed without confirming the file runs
+      confidence: ...                  # REQUIRED. high = declared script or verified __main__/runnable file; inferred = command reconstructed without confirming the file runs. A simulator applied to a model file (the annotator never runs it) is always inferred.
   tests:                               # OPTIONAL
     framework: "pytest" | "unittest" | "Test.jl" | ...
     invocation: "pytest tests/"

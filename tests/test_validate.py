@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 from validate import (  # noqa: E402
     Validator,
     _count_needs_review,
+    _entry_point_warnings,
     _extract_dep_names,
     _find_non_numeric_leaves,
     _iter_io_slots,
@@ -55,7 +56,8 @@ def _minimal_section_b() -> dict:
         "status": "characterized",
         "language": {"name": "Python", "source": "README.md"},
         "environment_kind": {"value": "pip", "source": "README.md"},
-        "entry_points": [{"command": "python run.py", "purpose": "Run", "source": "README.md"}],
+        "entry_points": [{"command": "python run.py", "purpose": "Run", "source": "run.py",
+                          "confidence": "high"}],
     }
 
 
@@ -161,6 +163,29 @@ class TestSectionB:
         v = self._validator(tmp_path)
         result = v._check_section_b(_make_annotation(execution=execution))
         assert "execution.language.name" in result["empty"]
+
+    def test_model_files_absent_or_null_passes(self, tmp_path):
+        # OPTIONAL block: code repos omit it or set it null.
+        execution = {**_minimal_section_b(), "model_files": None}
+        result = self._validator(tmp_path)._check_section_b(_make_annotation(execution=execution))
+        assert result["missing"] == [] and result["empty"] == []
+
+    def test_model_files_complete_passes(self, tmp_path):
+        execution = {**_minimal_section_b(), "model_files": {
+            "master": "m.xml", "format": "SBML Level 2 Version 4",
+            "simulation_experiment": "m.sedml", "derived_exports": ["m.ode"],
+            "reference_result": None, "source": "manifest.xml", "confidence": "high",
+        }}
+        result = self._validator(tmp_path)._check_section_b(_make_annotation(execution=execution))
+        assert result["missing"] == [] and result["empty"] == []
+
+    def test_model_files_missing_required_and_absolute_paths(self, tmp_path):
+        execution = {**_minimal_section_b(), "model_files": {
+            "master": "/abs/m.xml", "derived_exports": ["C:/x/m.ode"], "source": "manifest.xml",
+        }}
+        result = self._validator(tmp_path)._check_section_b(_make_annotation(execution=execution))
+        assert set(result["missing"]) == {"execution.model_files.format", "execution.model_files.confidence"}
+        assert set(result["empty"]) == {"execution.model_files.master", "execution.model_files.derived_exports"}
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +365,42 @@ class TestSemanticEntryPoints:
         result = v._check_semantic(None, execution, None)
         assert result["execution_command_verified"] is False
 
+    def test_tool_applied_to_model_file_checks_source(self, tmp_path):
+        # "xppaut -silent model.ode": the program is not a repo file, so the
+        # entry's `source` (the file it runs) is what must exist.
+        (tmp_path / "model.ode").write_text("# xpp export")
+        ep = {"command": "xppaut -silent model.ode", "purpose": "Run", "source": "model.ode"}
+        execution = {**_minimal_section_b(), "entry_points": [ep]}
+        result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
+        assert result["execution_command_verified"] is True
+        assert result["execution_command_path"] == "model.ode"
+
+    def test_tool_with_missing_source_fails(self, tmp_path):
+        # Another existing token must not rescue a missing source file.
+        (tmp_path / "other.ode").write_text("# xpp export")
+        ep = {"command": "xppaut -silent model.ode other.ode", "purpose": "Run", "source": "model.ode"}
+        execution = {**_minimal_section_b(), "entry_points": [ep]}
+        result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
+        assert result["execution_command_verified"] is False
+
+    def test_inline_python_checks_source(self, tmp_path):
+        # Tier-4 libroadrunner one-liner: no script file; source is the model.
+        (tmp_path / "m.xml").write_text("<sbml/>")
+        ep = {"command": 'python -c "import roadrunner" <MODEL>', "purpose": "Run", "source": "m.xml"}
+        execution = {**_minimal_section_b(), "entry_points": [ep]}
+        result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
+        assert result["execution_command_verified"] is True
+
+    def test_missing_script_does_not_fall_back_to_later_tokens(self, tmp_path):
+        # A missing script must still fail even if a later argument exists.
+        (tmp_path / "data.csv").write_text("x")
+        execution = {
+            **_minimal_section_b(),
+            "entry_points": [{"command": "python missing.py data.csv", "purpose": "Run"}],
+        }
+        result = Validator(input_path=tmp_path)._check_semantic(None, execution, None)
+        assert result["execution_command_verified"] is False
+
     def test_no_entry_points_is_not_a_failure(self, tmp_path):
         execution = {**_minimal_section_b(), "entry_points": []}
         v = Validator(input_path=tmp_path)
@@ -456,3 +517,62 @@ class TestFindNonNumericLeaves:
         # same value must not be treated inconsistently by the two layers.
         annotation = {"execution": {"compute": {"cpu_cores": {"value": "4.0"}}}}
         assert _find_non_numeric_leaves(annotation) == []
+
+
+# ---------------------------------------------------------------------------
+# Entry points a machine cannot run unattended — warning-only CLI field
+# ---------------------------------------------------------------------------
+
+
+def _eps(*commands: str) -> dict:
+    """execution dict whose entry_points carry the given commands, in order."""
+    return {"entry_points": [{"command": c, "purpose": "Run"} for c in commands]}
+
+
+class TestEntryPointWarnings:
+    def test_khajanchi_before_is_flagged(self):
+        # The annotation envbuild escalated on (run explore-sbml-1): COPASI GUI
+        # first, XPP without -silent, MATLAB without -batch.
+        found = _entry_point_warnings(_eps(
+            "COPASI khajanchi2017.cps",
+            "xppaut khajanchi2017.ode",
+            "matlab khajanchi2017-matlab.m",
+        ))
+        assert [w["index"] for w in found] == [0, 1, 2]
+        assert "GUI binary" in found[0]["reason"]
+        assert "-silent" in found[1]["reason"]
+        assert "-batch" in found[2]["reason"]
+
+    def test_khajanchi_after_is_clean(self):
+        # Revised order from references/sbml-model-reference.md.
+        assert _entry_point_warnings(_eps(
+            "xppaut -silent khajanchi2017.ode",
+            "octave-cli khajanchi2017-octave.m",
+            "CopasiSE khajanchi2017.cps",
+            "matlab -batch \"run('khajanchi2017-matlab.m')\"",
+        )) == []
+
+    def test_proprietary_first_is_flagged(self):
+        found = _entry_point_warnings(_eps(
+            "matlab -batch \"run('m-matlab.m')\"",
+            "octave --no-gui m-octave.m",
+        ))
+        assert len(found) == 1 and found[0]["index"] == 0
+        assert "proprietary" in found[0]["reason"]
+
+    def test_matlab_model_with_python_plotting_is_not_flagged(self):
+        # A python helper is not an open way to run the model; moving it first
+        # would make envbuild treat the plotting script as the model.
+        assert _entry_point_warnings(_eps(
+            "matlab -batch \"run('model.m')\"",
+            "python plot_results.py",
+        )) == []
+
+    def test_matlab_only_is_not_an_order_problem(self):
+        # Nothing open to move ahead of it (Malinzi-style single-tool entry).
+        assert _entry_point_warnings(_eps("matlab -batch \"run('m.m')\"")) == []
+
+    def test_python_and_missing_entry_points_report_nothing(self):
+        assert _entry_point_warnings(_eps("python run.py <config>")) == []
+        assert _entry_point_warnings({}) == []
+        assert _entry_point_warnings(None) == []
