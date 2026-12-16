@@ -55,6 +55,15 @@ Before reading anything in depth, get the lay of the land:
 
 Write a brief inventory note to yourself (mental or scratch). You'll cite specific files in the YAML's `source` fields.
 
+**Framework dispatch.** After inventory, check the model against the table below. If a row's signal matches, **read that one reference file now and apply its framework-specific heuristics throughout Passes 1–3**. **Precedence: where the framework file and a generic pass instruction conflict, the framework file WINS** — it is more specific to the artifact in front of you. (Example: if the framework file says "enumerate every runnable module" and Pass 2's generic bullet says "copy the README's literal commands," you enumerate.) The one thing a framework file never overrides is `references/schema.md` — field names, envelopes, and required/optional status always come from the schema. If no row matches, skip this step entirely and do not read any framework file — the generic passes cover it.
+
+| Framework | Signal (any) | Reference |
+|---|---|---|
+| Vivarium | dependency `vivarium`/`vivarium-core`; any import from `vivarium.core.*` | `references/vivarium-model-reference.md` |
+| SBML | COMBINE `manifest.xml` whose `master="true"` file is SBML; or the artifact is a lone SBML file (root element `<sbml`) | `references/sbml-model-reference.md` |
+
+(One row per supported framework. Match at most one, the first matching row in table order; the generic entry-point / classification / I/O guidance in Passes 1–3 still applies for everything the framework file doesn't override.)
+
 ### Pass 1 — Model identity & biology (Section A)
 
 Read the README first; it's where authors put the high-level pitch. Then skim the top of the main module / entry script. You're looking for:
@@ -98,10 +107,17 @@ You want a reviewer to be able to run this model after reading the YAML. Pull ou
 - **Dependencies**: read `requirements*.txt`, `pyproject.toml [project] dependencies` and any optional-dependencies groups, `environment.yml`, `Pipfile`, `Project.toml`, `package.json`, `DESCRIPTION` Imports/Depends. Capture name + version constraint. Don't try to expand transitive deps.
 - **System-level dependencies**: anything in `apt-get install` lines of the Dockerfile, README "Installation" prerequisites (compilers, BLAS, CUDA, MPI, GraphViz, Java).
 - **Compute requirements**: GPU? Multi-core / MPI? Approximate memory and runtime if the README mentions them. Note "unknown" rather than guessing.
-- **Entry points / how to run**: the literal command(s) from README "Usage" sections or `[project.scripts]`. Include arguments where reasonable.
+- **Entry points / how to run**: `[project.scripts]` / `console_scripts` first, then the commands in README "Usage" sections, then any additional runnable modules you can enumerate structurally (a `__main__` block, a `bin/` script, a notebook). **Decompose the command.** The `command` field is the **base invocation only** — interpreter + script/module, plus `<PLACEHOLDER>` tokens for required positionals. Never inline flags/options as free-text (no `[--foo]`, no `--config x`). Whenever an entry parses arguments (argparse, click, `sys.argv`, or documented console-script flags), enumerate every flag/option/positional into the structured **`arguments`** list — each with `name` (the canonical CLI token, not a doc label), `default`, `enums`, `data_type` (`"bool"` for presence flags), `position` (>=1 for positionals, unique per entry), and `user_can_override`. See `references/schema.md` for the exact field shape. Emit `arguments: []` only when the entry truly takes none. Each entry's **`source` is the file that makes it runnable** — the module path holding the `__main__` block, or the config that declares the script (`pyproject.toml` / `setup.py`) — **not** a README line reference; if the README also documents it you may append that, but the runnable file comes first. Each entry also carries a **`confidence`**: `high` for a declared console-script or a file you confirmed has a `__main__` / is otherwise runnable, `inferred` when you reconstructed the command without confirming the file runs. When an entry writes results to a known directory or file, record it in the optional **`default_output_location`** as a **repo-relative** path (never absolute); omit or null it when the entry produces no files or the location is undeterminable.
+
+  **Completeness rule (mirrors the Pass 4 reproducibility invariant).** `entry_points` must be *exhaustive*, not a representative sample. The README's "Usage" section usually shows one command per way-of-running; the repo often exposes many more runnable modules than the README documents. Enumerate them structurally (e.g. `grep -rl "__main__"`, the `[project.scripts]` table, `bin/`) rather than copying only the README's examples — building the full list this way is high-confidence **structural** extraction, so it is not constrained by the "copy only what a source states verbatim" discipline that governs Passes 0–3. If you deliberately leave any runnable entry point out (e.g. a budget cap on a large repo), you MUST record the omitted scope in `provenance.partial_annotation_scope.deferred` — a non-empty `entry_points` list that silently drops runnable modules is not acceptable. (Framework reference files may refine *which* modules count as entry points; when one is loaded, it wins per the Pass 0 precedence rule.)
+
+  **Order, batch flags, real programs.** Three rules make the list usable by a machine:
+  - *Order is meaningful.* Consumers (the environment builder, the registry) start from `entry_points[0]`. Put entries that run unattended on open-source software first, and proprietary or GUI-only tools (MATLAB, a GUI application) last. Keep the list exhaustive; only the order changes.
+  - *Batch-flag exception.* A flag without which the program cannot run unattended (e.g. `xppaut -silent`, `matlab -batch`) is part of the base invocation and stays in `command`. Every other flag still goes in `arguments`.
+  - *The program must be real.* The program in `command` must be an executable named by a source file or by a loaded framework reference's runner table. Never write a descriptive placeholder ("SBML-compatible simulator") or an invented tool name. If no real program can be named, say so in `execution.notes`.
 - **Tests**: presence and how to invoke them.
 
-If the model is just a single file (e.g. an SBML file), execution metadata is mostly about the simulator it targets — capture that instead.
+If the model is a model file rather than code (SBML, CellML, NeuroML), every entry point is a tool applied to that file. For SBML, the Pass 0 dispatch loads `references/sbml-model-reference.md`, which defines the allowed tools and their order.
 
 Sections A and B are validated against `references/schema.md` at the end, in Assembly — there is no mid-workflow checkpoint. Fill `model:` and `execution:` as completely as the sources allow now; you will run the structural gate once, on the finished file, before presenting it.
 
@@ -110,6 +126,8 @@ Sections A and B are validated against `references/schema.md` at the end, in Ass
 This is usually the section with the least explicit documentation; expect to read code, not just docs.
 
 **Reading budget.** Open the primary entry point and at most 2–3 modules it directly imports — usually a config/parameters module, a top-level model class, and an output/writer module. If you can't find a field's value in those files, leave it with `confidence: none` and a brief curator note rather than doing a depth-first search of the whole codebase. A first-pass annotation is allowed to be incomplete; an over-budget one that stalls is not.
+
+**Parameter extraction cap (constraint relaxation).** Extract at most **10 parameters per file**. If a file's `defaults` dict or config block contains more, extract the 10 with the most complete inline documentation (docstring, type hint, or unit comment) and record the rest in `provenance.partial_annotation_scope.deferred` as a single entry: `{reason: "parameter_cap", scope: "<module>: <N> total parameters, 10 extracted", passes_affected: ["3", "4"]}`. This bounds Pass 4 OLS call count to a predictable maximum.
 
 **Fast path — config-driven models.** If a config file governs the run (`config.yaml`, `params.json`, `settings.toml`, an `experiments/*.yaml`, or similar), treat it as the source of truth for `io.inputs.parameters` and derive the schema almost 1:1: each top-level key becomes a parameter entry with its value as `default_value`, and the file path goes in `source`. Still infer units and biological meaning from surrounding comments, docstrings, and variable names — the config file alone rarely tells you what the parameters *mean*, only what they're set to. If multiple config files exist (e.g. `experiments/chemotaxis_default.yaml`, `experiments/chemotaxis_long.yaml`), pick the one the README points to as canonical, or the one with `default` in its name, and note the alternatives in `notes`.
 
@@ -125,6 +143,8 @@ For **outputs**:
 - Where outputs are written (working dir, `output/`, configurable).
 
 For every parameter and output, **capture units even when they aren't explicit** — infer from context and mark `confidence: inferred`. Units will be mapped to UO IRIs in Pass 4.
+
+**Numeric values are scalars, not ranges.** If a config/docstring/README gives a range or several examples for a parameter, initial condition, or `experiment_protocol.timestep`/`duration` (e.g. "timestep is 0.01-10s depending on process", "~30 minutes for the larger run"), extract one representative number into `value`/`default_value` and record the full range in `description`. A range or prose string in a numeric field breaks downstream type validation in the registry API — see `references/schema.md`'s Conventions reminder.
 
 ### Pass 4 — Ontology mapping via OLS
 
@@ -143,7 +163,9 @@ Strategy per term:
 
 Don't try to map purely structural fields (version strings, file paths, license SPDX codes — SPDX is already a controlled vocabulary).
 
-Batch tip: group queries by ontology so you reuse the same `ontologyId` repeatedly. This keeps similar terms mapped consistently.
+Batch tip: group queries by ontology and issue all same-ontology calls **in a single parallel turn** — emit multiple `ols-ontology:searchClasses` calls with the same `ontologyId` as one batch rather than one at a time. This keeps similar terms mapped consistently and reduces wall time.
+
+**IRI reuse shortcut (constraint relaxation).** If the exact same `(query string, ontologyId)` pair was already looked up and *accepted* earlier in this Pass 4 session, reuse the IRI without a new OLS call. Set `mapping_confidence` one step lower than the original (`high` → `medium`, `medium` → `low`), and add `notes: "IRI reused from <source_field_path>"`. Do not add a duplicate entry to `provenance.unmapped_fields`. Only apply to *identical* query strings — never to similar-but-different terms.
 
 ### Assembly
 
@@ -151,11 +173,13 @@ Once all four passes are done:
 
 1. Render the content following `references/schema.md`. Use the BioModels/MIRIAM qualifier vocabulary where it applies (e.g. `bqbiol:is`, `bqbiol:hasTaxon`, `bqmodel:isDerivedFrom`).
 2. Build the `provenance` content: timestamp, the path you annotated, the list of source files you actually read, the OLS lookups, `unmapped_fields`, `partial_annotation_scope`, a `validation` sub-block (see `references/schema.md`), and a `human_review_required: true` flag.
-3. Write the **annotation package** as a folder `metadata-package/` **inside the model's own directory** (the repo/folder you annotated — not your cwd), with two YAML files:
+3. **Pre-flight self-check.** Before writing any YAML, verify every required Section A field (`model.*`) from `references/schema.md` is present in your Pass 1 extractions, and every required Section B field (`execution.*`) is present in your Pass 2 extractions. Resolve gaps now — while source files are still fresh in context — by setting missing fields to `confidence: none` / `not_determined` rather than omitting them. The validator rejects *absent* keys, not empty-confidence values. This pre-flight eliminates the most common fix-and-rerun loops without running the validator twice.
+
+4. Write the **annotation package** as a folder `metadata-package/` **inside the model's own directory** (the repo/folder you annotated — not your cwd), with two YAML files:
    - `metadata-package/metadata.yaml` — `schema_version`, `model:`, and the identity/ontology half of `provenance:` (`files_inspected`, `ontology_lookups`, `unmapped_fields`, `partial_annotation_scope`).
    - `metadata-package/execution.yaml` — `schema_version`, `execution:`, `io:`, and the `validation` half of `provenance:`.
    - Repeat the run-stamp (`annotated_at`, `annotated_by`, `source_root`, `human_review_required`) in both files so each stands alone.
-4. **Validation gate — mandatory, run on the package you just wrote. Do not present the annotation until this exits 0.** Run the bundled validator against the real package (`uv run` resolves the PyYAML dependency inline — no install step, no MCP server).
+5. **Validation gate — mandatory, run on the package you just wrote. Do not present the annotation until this exits 0.** Run the bundled validator against the real package (`uv run` resolves the PyYAML dependency inline — no install step, no MCP server).
 
    **Locating the script.** `scripts/validate.py` ships *inside this skill's directory*, which is **not** your current working directory (your cwd is the model repo you are annotating). Resolve the path against the skill directory — the directory holding this `SKILL.md`. Your harness tells you where that is: it loads the skill with a `location=<.../SKILL.md>` attribute / a "References are relative to `<dir>`" line. Take that `<dir>` and run `<dir>/scripts/validate.py`. Do **not** run a bare `scripts/validate.py` (resolves against cwd and fails) and do **not** `find`/`rg` the filesystem for it — the path is already known from the skill location.
 
@@ -166,13 +190,15 @@ Once all four passes are done:
 
    (Important: Try `uv` first, if `uv` is unavailable, fall back to `python3 "$SKILL_DIR/scripts/validate.py" --package <model-repo-root>/metadata-package` with PyYAML installed.) It reconstructs the `model:` and `execution:` sections from the two files, checks them against the REQUIRED fields in `references/schema.md`, prints a JSON result to stdout, and sets its exit code:
 
-   - **Exit 0 (`status: "pass"`):** overwrite `provenance.validation` **in `execution.yaml`** with `{method: "cli", status: "pass", flagged_fields: []}` — this must be a populated mapping, not an empty `{}`. Then proceed to step 5.
+   - **Exit 0 (`status: "pass"`):** overwrite `provenance.validation` **in `execution.yaml`** with `{method: "cli", status: "pass", flagged_fields: []}` — this must be a populated mapping, not an empty `{}`. Then proceed to step 6.
    - **Exit 1 (`status: "fail"`):** this is an instruction to go back and fix, not a reason to stop. The `missing_required_fields` and `empty_required_fields` lists name every field needing attention by path (e.g. `"model.name"` → `metadata.yaml`, `"execution.entry_points"` → `execution.yaml`). For each path: go back to the pass that owns it (Pass 1 for `model.*`, Pass 2 for `execution.*`), re-read the source files, and fill or correct the field in the written file — do not fabricate a value to satisfy the check; if a source truly lacks it, that is a `confidence: none` / `not_determined` value, which still resolves the structural gate. Record every path you touched in `execution.yaml`'s `provenance.validation.flagged_fields`, then re-run the validator. Repeat this fix-and-re-run loop until it exits 0. Never present a `status: "fail"` annotation.
    - **Exit 2:** usage error (missing file or unparseable YAML) — fix the invocation or the YAML and re-run.
 
+   The JSON may also carry warning-only lists that do not change the exit code. **`entry_point_warnings`** names entries a machine cannot run as written (a GUI binary, a missing batch flag, a proprietary tool first). Fix each one in `execution.yaml` and re-run before presenting; if you leave one, explain why in `execution.notes`.
+
    This is the only structural gate and it is not optional. Running it is the definition of "done" — an annotation that has not exited 0 is not finished, regardless of how complete it looks.
-5. Write `metadata-package/README.md` — a model-card summary the curator reads first: model name + one-line type (`model_class` / `formalism`), organism/biology, a "Package contents" file list, what the annotation covers, what was deferred (passes/sections skipped, count of `mapping_confidence: none`), and the fields most needing human review (low/`none` confidence). Keep it skimmable — it mirrors the YAML, it doesn't replace it.
-6. Briefly summarize for the user: what type of model it is, the most notable fields you filled, anything where confidence was low, and which sections need human review most. Then present the package.
+6. Write `metadata-package/README.md` — a model-card summary the curator reads first: model name + one-line type (`model_class` / `formalism`), organism/biology, a "Package contents" file list, what the annotation covers, what was deferred (passes/sections skipped, count of `mapping_confidence: none`), and the fields most needing human review (low/`none` confidence). Keep it skimmable — it mirrors the YAML, it doesn't replace it.
+7. Briefly summarize for the user: what type of model it is, the most notable fields you filled, anything where confidence was low, and which sections need human review most. Then present the package.
 
 ---
 
@@ -232,6 +258,8 @@ Pointers and per-field ontology choices are in `references/ontologies.md`.
 - `references/ontologies.md` — which ontology to consult for which field, with OLS query tips.
 
 Read both before writing your final output.
+
+**Framework reference files** (`references/<framework>-model-reference.md`, e.g. `vivarium-model-reference.md`) are **conditionally** loaded — read one only when the Pass 0 Framework dispatch table matches. They carry framework-specific extraction heuristics that **override the generic pass guidance on conflict** (see Pass 0 "Framework dispatch" precedence rule); they point back at `schema.md` for field shape and never redefine schema fields. Unlike `schema.md`/`ontologies.md`, they are not read on every run.
 
 ## Available scripts
 

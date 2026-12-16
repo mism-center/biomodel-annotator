@@ -27,6 +27,10 @@ CLI exit code rules (structural check only):
     1 — any REQUIRED field missing or empty (details in stdout JSON)
     2 — usage error (bad args, missing file, or unparseable YAML)
 
+CLI warning-only fields (present only when non-empty; do not change exit code):
+    - range_like_numeric_fields — range/prose in a numeric leaf field
+    - entry_point_warnings — GUI binary, missing batch flag, proprietary tool first
+
 Warnings produced by Validator.validate() (do not change exit code):
     - needs_review count > 5
     - ontology coverage < 40% of eligible fields
@@ -82,6 +86,21 @@ REQUIRED_SECTION_B: list[tuple[str, str]] = [
     ("entry_points",     "list"),
 ]
 
+# Required keys on each execution.entry_points item (schema: command/purpose/source/confidence
+# REQUIRED; arguments/default_output_location OPTIONAL). default_output_location, when present,
+# must be a repo-relative path.
+REQUIRED_ENTRY_POINT_KEYS: list[str] = ["command", "purpose", "source", "confidence"]
+
+# execution.model_files is OPTIONAL, but when present these keys are REQUIRED in
+# the block (schema.md), and every path in it must be repo-relative.
+REQUIRED_MODEL_FILES_KEYS: list[str] = ["master", "format", "source", "confidence"]
+_MODEL_FILES_PATH_KEYS: list[str] = ["master", "simulation_experiment", "reference_result"]
+
+
+def _not_repo_relative(p: Any) -> bool:
+    """True if p is not a non-empty repo-relative path (absolute POSIX or Windows-drive)."""
+    return not isinstance(p, str) or p == "" or os.path.isabs(p) or (len(p) >= 2 and p[1] == ":")
+
 # Fields eligible for ontology mapping in the full annotation
 _ONTOLOGY_ELIGIBLE_PATHS = [
     "model.model_class",
@@ -109,6 +128,100 @@ def _get_leaf_value(field: Any) -> Any:
     if isinstance(field, dict):
         return field.get("value")
     return field
+
+
+# Leaf paths that must hold a single int/float value — not a range, not prose.
+# Kept in sync with references/schema.md's Conventions reminder and
+# Docs/rangefix/Range-Value-Fix-Plan.md. Deliberately excludes
+# io.inputs.parameters[].default_value / io.inputs.initial_conditions[].value /
+# execution.entry_points[].arguments[].default, which are legitimately
+# free-form (Any) end to end.
+_NUMERIC_LEAF_PATHS: list[tuple[str, str]] = [
+    ("execution.compute.cpu_cores", "int"),
+    ("execution.compute.memory_gb", "float"),
+    ("execution.compute.typical_runtime", "float"),
+    ("io.experiment_protocol.timestep", "float"),
+    ("io.experiment_protocol.duration", "float"),
+]
+
+
+def _find_non_numeric_leaves(annotation: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return {field_path, value} for each scoped leaf whose value isn't numeric.
+
+    Plain float()/int() attempt, not a regex — a prose string like "~30
+    minutes for the larger efficacy simulation" has no digit-dash-digit
+    range pattern to match but still breaks downstream type validation in
+    the registry API (see Docs/rangefix/Range-Value-Fix-Plan.md Step 0.1).
+    ``kind="int"`` goes through float() first, mirroring the ingest-side
+    ``_num()`` helper in model-discovery's metadata_package.py, so a
+    numeric-ish string like "4.0" is treated consistently by both layers
+    (accepted — either an int or a float is fine here) rather than this
+    checker flagging something ingest would happily store.
+    Warning-only: does not affect the CLI's exit code.
+    """
+    flagged: list[dict[str, Any]] = []
+    for path, kind in _NUMERIC_LEAF_PATHS:
+        node: Any = annotation
+        for part in path.split("."):
+            node = (node or {}).get(part) if isinstance(node, dict) else None
+        val = _get_leaf_value(node)
+        if val is None:
+            continue
+        cast = int if kind == "int" else float
+        try:
+            cast(float(val)) if cast is int else cast(val)
+        except (TypeError, ValueError):
+            flagged.append({"field_path": path, "value": val})
+    return flagged
+
+
+# Programs a machine cannot run unattended as written. Kept in sync with the
+# batch-flag rule in references/schema.md (entry_points.command) and the runner
+# table in references/sbml-model-reference.md. Keys are lowercase program names.
+_GUI_BINARIES = {"copasi", "copasiui"}  # COPASI GUI; the CLI engine is CopasiSE
+_BATCH_FLAGS: dict[str, set[str]] = {
+    "xppaut": {"-silent"},
+    "octave": {"--no-gui", "--no-window-system", "-W"},  # octave-cli needs none
+    "matlab": {"-batch"},
+}
+_PROPRIETARY = {"matlab"}
+# Open simulators that run a model export on their own. Only these count as an
+# "open alternative" to a proprietary first entry: a later python/R entry may be a
+# plotting helper, not another way to run the model.
+_OPEN_SIMULATORS = {"xppaut", "octave", "octave-cli", "copasise", "scilab-cli"}
+
+
+def _entry_point_warnings(execution: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return {index, command, reason} for entry points that cannot run unattended.
+
+    Catches the failure modes envbuild hit on BioModels entries: a GUI binary,
+    a missing batch-mode flag, or a proprietary tool listed first while an open
+    simulator runs the model later (consumers start from entry_points[0]).
+    Warning-only: does not affect the CLI's exit code.
+    """
+    eps = (execution or {}).get("entry_points")
+    if not isinstance(eps, list):
+        return []
+    found: list[dict[str, Any]] = []
+    progs: list[str] = []
+    for i, ep in enumerate(eps):
+        cmd = str(ep.get("command") or "") if isinstance(ep, dict) else ""
+        tokens = cmd.split()
+        # Program name without any directory prefix ("/usr/bin/xppaut" -> "xppaut").
+        prog = os.path.basename(tokens[0]).lower() if tokens else ""
+        progs.append(prog)
+        if prog in _GUI_BINARIES:
+            found.append({"index": i, "command": cmd,
+                          "reason": "GUI binary; use the command-line engine (CopasiSE)"})
+        elif prog in _BATCH_FLAGS and not _BATCH_FLAGS[prog] & set(tokens[1:]):
+            flags = " or ".join(sorted(_BATCH_FLAGS[prog]))
+            found.append({"index": i, "command": cmd,
+                          "reason": f"needs a batch-mode flag ({flags}) to run unattended"})
+    # Order: a proprietary tool first while a later entry is an open simulator.
+    if progs and progs[0] in _PROPRIETARY and any(p in _OPEN_SIMULATORS for p in progs[1:]):
+        found.append({"index": 0, "command": str(eps[0].get("command")),
+                      "reason": "proprietary tool listed first; move the open simulator entries before it"})
+    return found
 
 
 class Validator:
@@ -283,6 +396,67 @@ class Validator:
                 if not isinstance(raw, dict) or raw.get(sub_key) is None:
                     empty.append(f"{path}.{sub_key}")
 
+        # Strict per-item enforcement of entry_points (only when it is a non-empty list;
+        # the "list" kind above already flags a missing/empty entry_points).
+        entry_points = execution.get("entry_points")
+        if isinstance(entry_points, list):
+            for i, ep in enumerate(entry_points):
+                base = f"execution.entry_points[{i}]"
+                if not isinstance(ep, dict):
+                    empty.append(base)
+                    continue
+                for key in REQUIRED_ENTRY_POINT_KEYS:
+                    if ep.get(key) is None:
+                        missing.append(f"{base}.{key}")
+                    elif _get_leaf_value(ep.get(key)) in (None, ""):
+                        empty.append(f"{base}.{key}")
+                # default_output_location is optional, but when present must be a
+                # repo-relative path (reject absolute POSIX and Windows-drive paths).
+                loc = ep.get("default_output_location")
+                if loc is not None and _not_repo_relative(loc):
+                    empty.append(f"{base}.default_output_location")
+                # arguments is optional, but when present each item needs a
+                # non-empty `name` and assigned positions (truthy) must be unique
+                # within the entry (mirrors the consumer's EntryPoint/Argument shape).
+                args = ep.get("arguments")
+                if args is not None:
+                    if not isinstance(args, list):
+                        empty.append(f"{base}.arguments")
+                    else:
+                        positions: list[Any] = []
+                        for j, arg in enumerate(args):
+                            abase = f"{base}.arguments[{j}]"
+                            if not isinstance(arg, dict) or _get_leaf_value(
+                                arg.get("name")
+                            ) in (None, ""):
+                                empty.append(f"{abase}.name")
+                                continue
+                            pos = arg.get("position")
+                            if pos:  # 0/None = unassigned option; ignore
+                                positions.append(pos)
+                        if len(positions) != len(set(positions)):
+                            empty.append(f"{base}.arguments (duplicate positions)")
+
+        # model_files: optional block (null for code repos); when present, enforce
+        # its REQUIRED keys and repo-relative paths.
+        mf = execution.get("model_files")
+        if mf is not None:
+            base = "execution.model_files"
+            if not isinstance(mf, dict):
+                empty.append(base)
+            else:
+                for key in REQUIRED_MODEL_FILES_KEYS:
+                    if mf.get(key) is None:
+                        missing.append(f"{base}.{key}")
+                for key in _MODEL_FILES_PATH_KEYS:
+                    if mf.get(key) is not None and _not_repo_relative(mf[key]):
+                        empty.append(f"{base}.{key}")
+                exports = mf.get("derived_exports")
+                if exports is not None and (
+                    not isinstance(exports, list) or any(_not_repo_relative(p) for p in exports)
+                ):
+                    empty.append(f"{base}.derived_exports")
+
         return {"missing": missing, "empty": empty}
 
     # ------------------------------------------------------------------
@@ -323,13 +497,16 @@ class Validator:
         # The legacy top-level execution_command field is not defined in the schema.
         if execution:
             entry_points = execution.get("entry_points") or []
-            cmd = None
+            cmd = source = None
             if isinstance(entry_points, list) and entry_points:
                 first_ep = entry_points[0]
                 if isinstance(first_ep, dict):
                     cmd = first_ep.get("command")
+                    source = first_ep.get("source")
             if cmd and cmd != "needs_review":
-                verified, path_str = self._verify_execution_command(str(cmd))
+                verified, path_str = self._verify_execution_command(
+                    str(cmd), source if isinstance(source, str) else None
+                )
                 result["execution_command_verified"] = verified
                 result["execution_command_path"] = path_str
                 if not verified:
@@ -351,13 +528,14 @@ class Validator:
 
         return result
 
-    def _verify_execution_command(self, cmd: str) -> tuple[bool, str]:
+    def _verify_execution_command(self, cmd: str, source: str | None = None) -> tuple[bool, str]:
         """
         Strip interpreter prefix and check the path exists under INPUT_PATH.
         Handles:
             python chemotaxis/composites/chemotaxis_minimal.py
             python3 chemotaxis/composites/chemotaxis_minimal.py
             python -m chemotaxis.composites.chemotaxis_minimal
+            xppaut -silent model.ode   (checks the entry's `source` instead)
         Returns (verified: bool, path_string: str).
         """
         cmd = cmd.strip()
@@ -373,11 +551,17 @@ class Validator:
             cmd = cmd.replace(".", "/") + ".py"
 
         # Strip any remaining arguments
-        path_part = cmd.split()[0] if cmd else cmd
+        tokens = cmd.split()
+        path_part = tokens[0] if tokens else cmd
+        if (self._input_path / path_part).exists():
+            return True, path_part
 
-        abs_path = self._input_path / path_part
-        exists = abs_path.exists()
-        return exists, path_part
+        # The program is not a repo file (a system tool, e.g. "xppaut -silent
+        # model.ode", or an inline "python -c ..."): check the file the entry
+        # declares it runs, its `source`, rather than guessing from later tokens.
+        if source and "." not in path_part and "/" not in path_part:
+            return (self._input_path / source).exists(), source
+        return False, path_part
 
     def _load_declared_deps(self) -> set[str]:
         """Return lowercase dep names found in setup.py / pyproject.toml."""
@@ -712,6 +896,19 @@ if __name__ == "__main__":
 
     v = Validator(input_path=Path(args.input_path))
     result = v._check_structural(None, None, annotation)
+
+    # Warning-only: a non-numeric value in a numeric leaf field (range, prose,
+    # approximation) does not change the exit code, but is surfaced so it
+    # isn't silently written into the package. See Docs/rangefix/Range-Value-Fix-Plan.md.
+    non_numeric = _find_non_numeric_leaves(annotation)
+    if non_numeric:
+        result["range_like_numeric_fields"] = non_numeric
+
+    # Warning-only: entry points a machine cannot run unattended as written
+    # (GUI binary, missing batch flag, proprietary tool first). See SKILL.md Pass 2.
+    ep_warnings = _entry_point_warnings(annotation.get("execution"))
+    if ep_warnings:
+        result["entry_point_warnings"] = ep_warnings
 
     print(json.dumps(result, indent=2))
     sys.exit(0 if result["status"] == "pass" else 1)

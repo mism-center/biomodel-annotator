@@ -157,19 +157,33 @@ execution:
       image_name: ...
       source: ...
   compute:                             # OPTIONAL
-    cpu_cores: { value, source, confidence }      # use null if not stated
-    memory_gb: { value, source, confidence }
+    cpu_cores: { value, source, confidence }      # use null if not stated. value is a single integer — never a range ("4-8") or prose ("~4").
+    memory_gb: { value, source, confidence }      # value is a single number — never a range or prose.
     gpu_required: { value, source, confidence }   # boolean
     parallelism: "single" | "multi-thread" | "multi-process" | "MPI" | "GPU" | "distributed"
-    typical_runtime: { value, unit, source, confidence }  # e.g. "minutes", "hours"
-  entry_points:                        # REQUIRED (non-empty list). one entry per command the user might invoke
-    - command: "python -m vivarium_chemotaxis.experiments.run_chemotaxis"
-      purpose: "Run the main chemotaxis experiment"
-      arguments:                       # capture if README documents them
-        - name: "--duration"
-          description: "Simulation duration in seconds"
-          default: 10.0
-      source: "README.md:120"
+    typical_runtime: { value, unit, source, confidence }  # unit e.g. "minutes", "hours". value is a single number ("30", not "~30 minutes" or "10-20") — put approximations/ranges in notes instead.
+  model_files:                         # OPTIONAL. For model-file artifacts (SBML, CellML, NeuroML, COMBINE archives); null for code repos. Tells consumers which file IS the model and which are derived conversions. All paths repo-relative.
+    master: "<model file>"             # REQUIRED in block. the model file (COMBINE manifest master="true", else the lone model file)
+    format: "<format name + version>"  # REQUIRED in block. format and version/level of the master, as the format names them
+    simulation_experiment: "<experiment file>"  # OPTIONAL. simulation-experiment file (e.g. SED-ML); null if none
+    derived_exports: ["<export file>"] # OPTIONAL. conversions of the master that entry_points run; [] if none
+    reference_result: "<figure or data file>"  # OPTIONAL. figure/data showing the expected result of a run; null if none
+    source: "<manifest or master file>"  # REQUIRED in block
+    confidence: ...                    # REQUIRED in block
+  entry_points:                        # REQUIRED (non-empty list). one entry per runnable module/command the user might invoke. ORDER IS MEANINGFUL: consumers start from entry_points[0] — put entries that run unattended on open-source software first, proprietary/GUI-only last.
+    - command: "python run_model.py <config>"   # REQUIRED. BASE invocation ONLY — interpreter + script/module, plus <PLACEHOLDER> tokens for required positionals. Do NOT inline flags/options as free-text (no "[--foo]", no "--config config.yaml"); every flag/option/positional goes in `arguments` below. ONE EXCEPTION: a flag without which the program cannot run unattended (batch/headless mode, e.g. "xppaut -silent", "matlab -batch") stays in `command`. The program must be a real executable named by a source or a framework reference's runner table — never a descriptive placeholder or invented tool.
+      purpose: "Run the main simulation"          # REQUIRED
+      arguments:                       # REQUIRED whenever the entry parses args (argparse/click/sys.argv/documented console-script flags); [] otherwise. One item per flag/option/positional. Enumerate them — do NOT bake them into `command`.
+        - name: "--duration"           # REQUIRED. canonical token: a flag EXACTLY as typed on the CLI ("--duration", "-n") or a bare positional name ("config"). NOT a doc label like "--duration / -d" or "-d, --duration".
+          description: "Simulation duration in seconds"  # OPTIONAL
+          default: 10.0                # OPTIONAL. default value; use false for a presence flag that is off by default.
+          enums: null                  # OPTIONAL. list of allowed values when constrained (e.g. ["--variable", "--expression"] or ["fast","slow"]); null if unconstrained.
+          data_type: "float"           # OPTIONAL. "bool" (presence flag, e.g. --topology), else "int" | "float" | "str" | "path".
+          position: 0                  # OPTIONAL. positional index (>=1, unique per entry) for positional args; 0 or omit for options/flags.
+          user_can_override: true      # OPTIONAL. may the caller change this at run time.
+      default_output_location: "out/run_model/"  # OPTIONAL. repo-relative path this entry writes results to (dir or file). Must be relative to the repo root — never absolute. Omit/null if the entry writes nothing or the location can't be determined.
+      source: "run_model.py"           # REQUIRED. the file that makes this runnable: the module path with the __main__ block, or the config declaring the script (pyproject.toml/setup.py). NOT a README line ref.
+      confidence: ...                  # REQUIRED. high = declared script or verified __main__/runnable file; inferred = command reconstructed without confirming the file runs. A simulator applied to a model file (the annotator never runs it) is always inferred.
   tests:                               # OPTIONAL
     framework: "pytest" | "unittest" | "Test.jl" | ...
     invocation: "pytest tests/"
@@ -224,8 +238,8 @@ io:
       source: ...
   experiment_protocol:                 # MIASE-style: how a typical run is set up
     description: ...
-    timestep: { value, unit, source, confidence }
-    duration: { value, unit, source, confidence }
+    timestep: { value, unit, source, confidence }  # value is a single number, never a range or "examples: ..." list
+    duration: { value, unit, source, confidence }  # value is a single number, never a range ("300-700") or a list of examples — pick one representative value; put the rest in description
     observables: [ ... ]
     source: ...
 ```
@@ -240,7 +254,7 @@ provenance:
   files_inspected:
     - "README.md"
     - "pyproject.toml"
-    - "vivarium_chemotaxis/experiments/run_chemotaxis.py"
+    - "src/run.py"
   validation:                            # REQUIRED. result of the final Sections A & B validation gate (scripts/validate.py)
     method: "cli" | "manual"             # "cli" = ran scripts/validate.py; "manual" = checked by hand against schema.md REQUIRED list
     status: "pass" | "fail"              # final status when the annotation was written (should be "pass")
@@ -256,11 +270,11 @@ provenance:
         - { ontology: "chebi", query: "alpha-methylaspartate", strategy: "lexical", hits: 0, accepted: false, reason: "no hits" }
         - { ontology: "chebi", query: "...", strategy: "embedding", hits: 0, accepted: false, reason: "embedding fallback unavailable (no can_embed=true model)" }
   partial_annotation_scope:              # if the run intentionally annotated a subset (e.g. only one of several processes in a multi-process repo), state what was IN scope. Empty/null means full coverage.
-    in_scope: ["chemotaxis/processes/chemoreceptor_cluster.py"]
+    in_scope: ["src/processes/module_a.py"]
     deferred:
-      - path: "chemotaxis/processes/flagella_motor.py"
-        reason: "same Vivarium 'defaults' pattern as chemoreceptor_cluster; deferred for token budget"
-      - path: "chemotaxis/processes/coarse_motor.py"
+      - path: "src/processes/module_b.py"
+        reason: "same parameter/config pattern as module_a; deferred for token budget"
+      - path: "src/processes/module_c.py"
         reason: "same pattern; deferred"
   human_review_required: true
   notes: ...
@@ -273,6 +287,16 @@ provenance:
 - Lists may be empty (`[]`) — emit them empty rather than omitting.
 - If a whole section is determinable, set its `status` to `not_determined` and explain in `notes`.
 - Use null, not empty strings, for unknown values.
+- Numeric leaf fields (`execution.compute.cpu_cores`/`memory_gb`/`typical_runtime`,
+  `io.experiment_protocol.timestep`/`duration`) must hold a single JSON
+  number. If the source states a range, approximation, or several examples
+  (e.g. "~30 minutes", "0.01–10 depending on process", "examples: 60, 500,
+  2500, 4000"), extract the single most representative value into `value`
+  and put the full range/approximation text in `description` — a range or
+  prose string in these fields breaks downstream type validation in the
+  registry API (confirmed live: `d1cd5d1a-...` and `42e1c7ea-...` both had
+  `GET /models/{id}` 500 for exactly this reason — see
+  `Docs/rangefix/Range-Value-Fix-Plan.md`).
 
 ## Strict definitions for `mapping_confidence` (reproducibility-critical)
 
