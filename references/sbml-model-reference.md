@@ -40,7 +40,7 @@ Treat the model as SBML if **either** holds:
 | 2 | COPASI (command-line engine) | `<name>.cps` | `CopasiSE <name>.cps` | candidate |
 | 2 | Scilab | `<name>.sci` | `scilab-cli -nb -quit -f <name>.sci` | candidate (flags unverified) |
 | 3 | MATLAB (proprietary) | `<name>-matlab.m`, `<name>.m` | `matlab -batch "run('<file>')"` | candidate |
-| 4 | libroadrunner, fallback only | master SBML | `python -c "import roadrunner,sys; print(roadrunner.RoadRunner(sys.argv[1]).simulate(0, float(sys.argv[2]), 1000))" <MODEL> <END_TIME>` | candidate |
+| 4 | libroadrunner, fallback only | master SBML | `python -c "import roadrunner,sys; print(roadrunner.RoadRunner(sys.argv[1]).simulate(0, float(sys.argv[2]), 1000))" <master>.xml <END_TIME>` | candidate |
 
 Rules:
 
@@ -53,7 +53,7 @@ Rules:
 
   Keep every tier 2–3 entry for completeness, after the tier-4 entry.
 
-  `<MODEL>` is `position: 1`, `data_type: "path"`, `default` = the master file. `<END_TIME>` is `position: 2`, `data_type: "float"`, `default` = the SED-ML `outputEndTime` or a horizon stated in `curation_notes.txt`; if neither exists, `default: null` and the description says "no simulation horizon in sources; caller must supply". Add `libroadrunner` to `dependencies.runtime`. `purpose` must say "candidate runner, not yet validated by envbuild".
+  Write the master file's actual name where the table says `<master>.xml`: it is this record's own model, not an input, so it is never a `<PLACEHOLDER>` or an argument (a `<MODEL>` blank invites a caller to run another model under this record's name). `<END_TIME>` is the only argument: `position: 1`, `data_type: "float"`, `default` = the SED-ML `outputEndTime` or a horizon stated in `curation_notes.txt`; if neither exists, `default: null` and the description says "no simulation horizon in sources; caller must supply". Add `libroadrunner` to `dependencies.runtime`. `purpose` says what the entry integrates (e.g. "Integrate the SBML model with libroadrunner"), never whether it has been run: `confidence: inferred` already says the annotator did not run it, and envbuild records its result on the entry itself.
 - **Never emit** `COPASI`/`CopasiUI` (GUI binaries), `sedml-run` or any other tool not in this table, or a descriptive placeholder such as "SBML-compatible simulator". If you believe a tool is missing from the table, say so in `execution.notes`. Do not emit it.
 - **`confidence: inferred`** on every entry. The annotator does not execute the tool, so nothing has been verified runnable.
 - **`purpose`** says what the entry integrates and any caveat: CopasiSE: "time-course task must be scheduled in the .cps to produce output"; MATLAB: "proprietary; not available on the open platform".
